@@ -7,10 +7,10 @@ How the tests work and how to run them: [README.md](README.md).
 
 | | |
 |---|---|
-| Backend | Production image (`node dist/main`), Node 24, **1 CPU / 1 GB** container limit |
-| Database | Postgres 16, 1 CPU / 1 GB, app pool = 10 connections (pg default) |
+| Backend | Production image (`node dist/main`), Node 24, **1 CPU / 1 GB**. Since 2026-12-20 pinned to one real core |
+| Database | Postgres 16, 1 CPU / 1 GB, app pool = 10 connections (pg default). Since 2026-12-20 pinned to one real core |
 | Dataset | 500 users, 1 server, 5 channels, 200k messages (`seed/seed.sql`) |
-| Load generator | k6 v1.8.2 on the same machine (12 cores, 15 GB RAM) |
+| Load generator | k6 on the same machine. Old PC: v1.8.2. New PC: v2.4.0, on its own cores ([details](#new-pc-2026-12-20)) |
 | Rate limiter | Lifted via `THROTTLE_LIMIT` / `AUTH_THROTTLE_LIMIT` (all VUs share one IP) |
 
 ## Starting SLOs
@@ -29,9 +29,12 @@ _Filled in as the tests are run._
 |---|---|---|---|
 | Smoke | `smoke-20261025-234747` | ✅ Pass, 0 errors | Older-page history read: p95 **250 ms with 1 VU** (full table scan) |
 | Load #1 | `load-20261026-005108` | ❌ older page p95 395 ms. ⚠ Not valid as the baseline (20-identity bug) | 35 req/s, 21% backend CPU, tails 5–35× the idle values |
-| **Load #2 (baseline)** | `load-20261026-011311` | ❌ older page p95 405 ms, everything else passes | 50 sessions/min = 61 req/s. Backend 22% / Postgres 27% CPU |
-| Stress | | | |
-| Spike | | | |
+| Load #2 (old PC baseline) | `load-20261026-011311` | ❌ older page p95 405 ms, everything else passes | 50 sessions/min = 61 req/s. Backend 22% / Postgres 27% CPU |
+| Load #3 (new PC, CPU quota) | `load-20261220-103452` | ✅ Pass. ⚠ CPU limit was a quota, not a core | Older page p95 148 ms |
+| Load #4 (one real core each) | `load-20261220-111759` | ✅ Pass | Older page p95 213 ms: the honest 1-core number |
+| **Load #5 (baseline, WebSocket)** | `load-20261220-113326` | ✅ Pass, 1,725/1,725 messages delivered | Round trip p95 35 ms. Backend 12% / Postgres 15% CPU |
+| Stress | `stress-20261220-114721` | Holds at 200/min except the older page, can't keep up past ~300–350 | 0 errors, but p95 reaches ~20 s |
+| Spike | `spike-20261220-120940` | ✅ Pass: survives 50 → 500/min | Normal again after ~1.5 min, nothing lost |
 | Soak | | | |
 
 ---
@@ -280,6 +283,205 @@ Same config, with the fix (each session picks a random one of the 100 online use
   5. Memory rose in both runs (+40–50 MB over 10 min). Watch it in the soak test.
   6. **Stress hypothesis:** ~320 ms of Postgres CPU and ~260 ms of backend CPU per session, so
      **Postgres saturates first, at ~190 sessions/min**.
+
+---
+
+## New PC (2026-12-20)
+
+Everything below ran on a different machine, so **don't compare it with the runs above**.
+
+| | Old PC | New PC |
+|---|---|---|
+| CPU | 12 threads (model not recorded) | AMD Ryzen 5 7600X, 6 cores / 12 threads |
+| k6 | v1.8.2 | v2.4.0 |
+
+The stress, spike and WebSocket work done on the old PC was never pushed, so it was rewritten here.
+
+### Load #3 — `load-20261220-103452` (first run on the new PC, REST only, quota limits)
+
+- **Commit:** `09f7fc2`. Same test and config as load #2. Smoke passed first (`smoke-20261220-110651`).
+- **Result:** ✅ every threshold passes. 50,377 requests, 0 failed, 0 dropped iterations, 65 req/s
+  during the hold. One session took 16.2 s.
+
+  | Endpoint (10-min hold) | median | p95 | p99 |
+  |---|---|---|---|
+  | `GET /api/messages/channel/:id (older page)` | 86 ms | 151 ms | 206 ms |
+  | `GET /api/messages/channel/:id` | 15 ms | 41 ms | 96 ms |
+  | `POST /api/messages` | 2.9 ms | 17 ms | 79 ms |
+  | `GET /api/servers` | 6.5 ms | 9 ms | 39 ms |
+  | `GET /api/auth/me` | 1.3 ms | 3.5 ms | **84 ms** |
+  | `GET /api/users/:id/avatar` | 1.7 ms | 3.9 ms | 34 ms |
+  | `GET /api/friendships` | 1.4 ms | 3.3 ms | 7 ms |
+  | `POST /api/auth/login` | 42 ms | 44 ms | 61 ms |
+
+- **Server side:** backend 0.145 core, Postgres 0.164 core. Throttled in 7.7% / 1.6% of periods.
+- **Conclusion: the CPU limit was wrong in every run so far.** `cpus: "1.0"` is a time quota, not a
+  core. `nproc` in both containers said 12. Threads ran on several cores at once, spent the
+  100 ms of quota early in the period, and then the whole container froze until the next one.
+  **Fixed:** each container is now pinned to one real core (`cpuset`), with no quota and no swap.
+
+### Load #4 — hypothesis, written before the run
+
+Only the CPU isolation changes (same REST journey, same level).
+
+1. No throttling, and p99 falls on the cheap endpoints (`/auth/me`, avatars, servers).
+2. The older history page may get **slower** at the median: Postgres runs that scan with 3
+   processes, which used to run on 3 cores and now share one.
+3. CPU used stays about the same: the work didn't change, only where it runs.
+
+### Load #4 — `load-20261220-111759` (REST only, one real core each)
+
+- **Commit:** `09f7fc2` + the `cpuset` change. Fresh seed, dev stack stopped.
+- **Result:** ✅ every threshold passes. 50,135 requests, 0 failed, 0 dropped iterations, 67 req/s
+  during the hold.
+
+  | Endpoint (10-min hold) | median #3 → #4 | p95 #3 → #4 | p99 #3 → #4 |
+  |---|---|---|---|
+  | `GET /api/messages/channel/:id (older page)` | 86 → **116 ms** | 148 → 213 ms | 201 → 246 ms |
+  | `GET /api/messages/channel/:id` | 15 → **32 ms** | 42 → 83 ms | 98 → 126 ms |
+  | `POST /api/messages` | 3 → 3 ms | 17 → 30 ms | 78 → 83 ms |
+  | `GET /api/servers` | 6.5 → 7.2 ms | 10 → 18 ms | 49 → 32 ms |
+  | `GET /api/auth/me` | 1.3 → 1.3 ms | 4 → 28 ms | 83 → 79 ms |
+  | `GET /api/users/:id/avatar` | 1.7 → 1.7 ms | 4 → 14 ms | 36 → 27 ms |
+  | `GET /api/friendships` | 1.4 → 1.6 ms | 3 → 13 ms | 7 → 35 ms |
+
+- **Server side:** backend 0.147 → **0.112** core, Postgres 0.164 → 0.150 core. No throttling
+  possible any more. CPU pressure: backend 6%, Postgres 11%.
+- **Hypotheses:** 1 ✗ mostly. p99 fell only for servers and avatars, barely moved for `/auth/me`
+  and rose for friendships. 2 ✓. 3 ✗: CPU went **down**, 24% on the backend.
+- **Conclusion:**
+  1. **The old limit made the server look faster than a 1-core server is.** p95 rose on every
+     endpoint. At this load the freezes were rare, and between them the containers were using
+     several cores at once, which hid work that now has to queue.
+  2. History reads were helped the most: their parallel scan ran on 3 cores.
+  3. The freezes were **not** the main cause of the tail on cheap endpoints, as I had assumed.
+     The likely cause is waiting for Postgres's core behind a history scan (not proven).
+  4. One run per setup, so small differences may be noise. The history medians are too big to be.
+
+### Smoke with WebSocket — `smoke-20261220-113149`
+
+✅ 683 requests, 0 failed, 12/12 messages delivered and saved. Round trip ~4 ms at idle.
+
+### Load #5 — hypothesis, written before the run
+
+The journey now chats over WebSocket instead of `POST /api/messages`, and 100 listeners are
+connected, ~20 per channel. Same session rate. This is the new baseline.
+
+1. Every SLO passes and no message is lost. Round trip p95 is close to what `POST /api/messages`
+   had (~30 ms), because both do the same DB work.
+2. Fan-out is small: ~150 messages/min × ~20 listeners ≈ 50 deliveries/s. Backend CPU rises by
+   less than 0.05 core.
+3. REST latency stays within ~20% of load #4.
+
+### Load #5 — `load-20261220-113326` ⭐ baseline (new PC, WebSocket)
+
+- **Commit:** `09f7fc2` + `cpuset` + the WebSocket journey. Fresh seed, dev stack stopped.
+- **Result:** ✅ every threshold passes. 48,801 requests, 0 failed, 0 dropped iterations, 65 req/s.
+  **1,725 of 1,725 messages delivered and saved**, 0 connections dropped. Session: 16.3 s.
+
+  | 10-min hold | median | p95 | p99 |
+  |---|---|---|---|
+  | Message round trip (WebSocket) | 2.9 ms | 35 ms | 92 ms |
+  | Message fan-out to a listener | 2.9 ms | 34 ms | 90 ms |
+  | `GET /api/messages/channel/:id (older page)` | 111 ms | 228 ms | 285 ms |
+  | `GET /api/messages/channel/:id` | 31 ms | 89 ms | 142 ms |
+  | `GET /api/servers` | 7.3 ms | 19 ms | 42 ms |
+  | `GET /api/auth/me` | 1.4 ms | 35 ms | 72 ms |
+  | `GET /api/users/:id/avatar` | 1.7 ms | 15 ms | 28 ms |
+  | `GET /api/friendships` | 2.2 ms | 11 ms | 18 ms |
+  | `POST /api/auth/login` | 48 ms | 121 ms | 158 ms |
+
+- **Server side:** backend 0.120 core (max 0.17), Postgres 0.148 (max 0.19). CPU pressure 7% / 11%.
+  Memory max 236 / 195 MB. Active DB connections ≤ 3. k6 used ~2% of one core.
+  The two history queries took 95 s of DB time; every other query together took a few seconds.
+- **Hypotheses:** 1 ✓ (round trip p95 35 ms vs 30 ms for the old POST). 2 ✓ (+0.008 core).
+  3 mostly ✓: history p95 +7–8%, but `/auth/me` p95 went from 28 to 35 ms.
+- **Conclusion:** **this is the baseline for this PC.** Chat over WebSocket costs almost nothing at
+  this level. Capacity is decided by the history queries.
+
+### Stress — hypothesis, written before the run
+
+100 → 200 → 300 → 400 → 500 sessions/min, 3 min each, then 3 min at 50.
+
+1. **Postgres saturates first, near 335 sessions/min** (178 ms of CPU per session). The backend
+   (144 ms) would last until ~415.
+2. The knee is between 200 and 300. The history reads cross their SLO first, the older page first
+   of all. At 400 and 500 everything that needs the DB slows down together.
+3. It fails by getting slower, not with errors: the DB pool queues without a timeout.
+4. During recovery, latency returns to baseline once the backlog of sessions is done.
+
+### Stress — `stress-20261220-114721`
+
+- **Commit:** `09f7fc2` + `cpuset` + WebSocket journey + `tests/stress.js`. Fresh seed.
+- **Result:** ✅ the 100/min level meets every SLO, as required. 403,872 requests, **0 failed**, no
+  crash, no dropped connection. Median / p95 per level, in ms:
+
+  | Sessions/min | 100 | 200 | 300 | 400 | 500 | recovery (50) |
+  |---|---|---|---|---|---|---|
+  | Older history page | 102 / 247 | 160 / **453** | 438 / **953** | 4487 / 7471 | 13826 / 19085 | 222 / 10392 |
+  | Latest history page | 34 / 108 | 57 / 194 | 188 / **614** | 4076 / 6590 | 13314 / 20445 | 708 / 12657 |
+  | `GET /api/servers` | 7 / 20 | 8 / 29 | 21 / 242 | 2045 / 3538 | 6306 / 9681 | 3713 / 10747 |
+  | `GET /api/auth/me` | 1 / 41 | 3 / 76 | 20 / 227 | 681 / 1479 | 3436 / 7459 | 2195 / 6882 |
+  | Login | 52 / 79 | 66 / 153 | 318 / 473 | 2989 / 4331 | 8344 / 10809 | 6871 / 15842 |
+  | Message round trip | 3 / 70 | 11 / 117 | 66 / **426** | 3300 / 5297 | 7996 / 9858 | 56 / 6781 |
+  | Messages back within 10 s | 100% | 100% | 100% | 100% | **53%** | 100% |
+  | Session length (s) | 16 / 19 | 16 / 21 | 17 / 22 | 52 / 82 | 151 / 187 | 41 / 111 |
+  | CPU, backend / Postgres | 0.20 / 0.26 | 0.42 / 0.48 | 0.68 / 0.67 | 0.88 / 0.69 | 0.86 / 0.60 | |
+
+- **⚠ Less load than configured at the top.** k6 dropped 630 sessions, because it had to create VUs
+  during the test. The 400 and 500 levels really started ~352 and ~359 sessions/min. The server was
+  already overloaded, so the conclusions hold, but the 500 column is not "500/min". Fixed for the
+  next run (`preAllocatedVUs: 1000`).
+- **Hypotheses:** 1 ✗ (see below). 2 partly: the older page already misses its SLO at 200, and the
+  rest breaks at 300. 3 ✓. 4 ✓: back to normal ~2 min after the load dropped.
+- **Conclusion:**
+  1. **Capacity:** every SLO holds at 100 sessions/min. At 200 only the older page fails. At 300 the
+     history pages and chat round trip fail. **Somewhere between 300 and ~350 the server can't keep
+     up**, and the backlog grows for as long as the load stays.
+  2. **It fails by getting slower, never with an error.** At the top, half the messages took over
+     10 s, but all 14,346 were saved. Users would see a frozen app with no error message.
+  3. **Postgres did not saturate first; the backend was closer to its limit** (0.88 core against
+     ~0.69). Neither reached 1.0. Core usage was checked during the spike test: nothing else was
+     using those cores. A separate 45 s overload probe showed why:
+     - **~45% of the backend's CPU went to V8's background threads**, not to the thread that runs
+       the app. Probably garbage collection of the large JSON responses (not confirmed). On one
+       core, they compete with the app.
+     - About half of the 10 pool connections were idle, waiting for the backend's next query.
+     So the two take turns waiting for each other, and the backend is the slower one.
+  4. The two history queries still took 2,654 s of DB time out of ~2,670 s. The missing
+     `(channelId, createdAt)` index is the first thing to fix.
+
+### Spike — hypothesis, written before the run
+
+50 sessions/min, then 500 within 10 s for 1 minute while 300 listeners connect, then 50 again.
+Known from the stress test: capacity is between 300 and 400 sessions/min.
+
+1. ~500 extra sessions arrive in a minute and the server can finish ~350, so a backlog builds up.
+   Latency reaches seconds, not tens of seconds, because the spike is short.
+2. No HTTP errors and no crash. Some messages take longer than 10 s.
+3. Connecting 300 listeners is cheap next to the history reads.
+4. It recovers within 2 minutes after the spike, so `recovered` meets the SLOs.
+
+### Spike — `spike-20261220-120940`
+
+- **Commit:** same as stress + `tests/spike.js`. Fresh seed.
+- **Result:** ✅ passes before and after the spike. 83,018 requests, **0 failed**, 0 dropped
+  iterations, no crash, **all 2,835 messages delivered and saved**. Median / p95 in ms:
+
+  | | before | spike | settling | recovered |
+  |---|---|---|---|---|
+  | Older history page | 100 / 186 | 4103 / 7035 | 199 / 4947 | 136 / 209 |
+  | Latest history page | 31 / 86 | 3533 / 6752 | 413 / 5649 | 31 / 76 |
+  | `GET /api/servers` | 7 / 12 | 951 / 2994 | 2363 / 4560 | 7 / 13 |
+  | Message round trip | 3 / 49 | 2941 / 5418 | 17 / 3674 | 3 / 41 |
+  | Session length (s) | 16 / 20 | 49 / 68 | 30 / 59 | 16 / 19 |
+
+- **Server side:** backend 0.82–0.95 core during the spike, Postgres ~0.70. Backend memory went from
+  ~210 to 408 MB, then stayed near 365 MB until the end.
+- **Hypotheses:** 1 ✓ (p95 5–8 s). 2 ✓, except that no message took over 10 s (max 6.4 s). 4 ✓:
+  latency was back to normal **~1.5 min** after the spike ended. 3 was not measured on its own.
+- **Conclusion:** the server survives a 10× burst without losing anything, but for about 2.5
+  minutes the app feels frozen. Memory that stays high is something to watch in the soak test.
 
 <!--
 ### <Test> — <testid>

@@ -4,9 +4,14 @@
 # touches the dev stack or its database. Stop the dev stack before running
 # tests anyway, otherwise it competes for CPU and skews results.
 #
-#   docker compose -f load-tests/docker-compose.loadtest.yml up -d --build
-#   docker compose -f load-tests/docker-compose.loadtest.yml down        # keep data
-#   docker compose -f load-tests/docker-compose.loadtest.yml down -v     # wipe data
+# Always start it through ./run.sh: it decides which CPU each service gets (LT_*_CPU*).
+#
+#   ./run.sh up | down | clean
+#
+# Why `cpuset` and not `cpus: "1.0"`? `cpus` is a time quota (100 ms of CPU per 100 ms period),
+# not a core: the container still sees every core of the machine. Its threads run in parallel,
+# spend the quota early in the period, and the whole container freezes until the next one.
+# `cpuset` gives it one real core and nothing else, like a 1-vCPU server.
 name: chatapp-loadtest
 
 x-db-url: &db-url postgresql://chatapp:chatapp_lt_pass@lt-postgres:5432/chatapp_loadtest
@@ -35,11 +40,10 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 1G
+    cpuset: ${LT_POSTGRES_CPU:?start the stack with ./run.sh up}
+    # memswap = memory means no swap: 1 GB is a hard limit.
+    mem_limit: 1g
+    memswap_limit: 1g
 
   # The production image has no Prisma CLI (it's a devDependency), so a one-off
   # container built from the `build` stage applies migrations and exits.
@@ -78,11 +82,9 @@ services:
       lt-migrate:
         condition: service_completed_successfully
     # Simulates a small VPS. Node runs JS on one thread, so 1 CPU is realistic.
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 1G
+    cpuset: ${LT_BACKEND_CPU:?start the stack with ./run.sh up}
+    mem_limit: 1g
+    memswap_limit: 1g
     # A real server would restart a crashed process; `docker inspect lt-backend`
     # → RestartCount tells you if that happened during a test.
     restart: on-failure
@@ -93,9 +95,10 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # ── Observability ──────────────────────────────────────────────────────────
+  # ── Observability (kept off the two cores under test) ──────────────────────
   prometheus:
     image: prom/prometheus:v3.15.1
+    cpuset: ${LT_LOADGEN_CPUS:?start the stack with ./run.sh up}
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=30d
@@ -111,6 +114,7 @@ services:
 
   grafana:
     image: grafana/grafana:13.0.11
+    cpuset: ${LT_LOADGEN_CPUS:?start the stack with ./run.sh up}
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
@@ -125,9 +129,10 @@ services:
     depends_on:
       - prometheus
 
-  # Container CPU / memory / throttling for lt-backend and lt-postgres.
+  # Container CPU / memory / CPU pressure for lt-backend and lt-postgres.
   cadvisor:
     image: ghcr.io/google/cadvisor:v0.60.6
+    cpuset: ${LT_LOADGEN_CPUS:?start the stack with ./run.sh up}
     privileged: true
     devices:
       - /dev/kmsg
@@ -145,6 +150,7 @@ services:
   # Postgres connections, transactions, table sizes.
   postgres-exporter:
     image: prometheuscommunity/postgres-exporter:v0.20.1
+    cpuset: ${LT_LOADGEN_CPUS:?start the stack with ./run.sh up}
     environment:
       DATA_SOURCE_NAME: postgresql://chatapp:chatapp_lt_pass@lt-postgres:5432/chatapp_loadtest?sslmode=disable
     depends_on:

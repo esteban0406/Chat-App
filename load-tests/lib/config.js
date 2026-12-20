@@ -2,7 +2,6 @@
 // Override any of them per run: ./run.sh smoke -e PAGINATION_RATIO=0
 
 export const BASE_URL = __ENV.BASE_URL || 'http://localhost:4001';
-// Used by the WebSocket scenario (Phase 7).
 export const WS_URL = __ENV.WS_URL || BASE_URL.replace(/^http/, 'ws');
 
 // Seed data (seed/seed.sql): lt_user_1 … lt_user_500, all members of one server.

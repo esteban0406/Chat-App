@@ -10,12 +10,12 @@ before moving on. The theory is in [README.md](README.md); the results go in [FI
 | 0 | Setup: stack, seed, throttle env vars, dashboards, docs | ✅ Done 2026-10-22 |
 | 1 | k6 Studio exploration (you: record, generate, validate) | ✅ Done 2026-10-25 (request count and journey decisions in FINDINGS.md) |
 | 2 | Shared k6 library, user journey, smoke test | ✅ Done 2026-10-25 (smoke passes, see FINDINGS.md) |
-| 3 | Load test (baseline) | ✅ Done 2026-10-26. Baseline = `load-20261026-011311` (fails only on the older page) |
-| 4 | Stress test (+ breakpoint variant) | ⏭ **Next**: hypothesis: Postgres saturates first at ~190 sessions/min |
-| 5 | Spike test | ⬜ |
+| 3 | Load test (baseline) | ✅ Done 2026-10-26. Redone on the new PC 2026-12-20: baseline = `load-20261220-113326` |
+| 4 | Stress test | ✅ Done 2026-12-20: can't keep up past ~300–350 sessions/min. The breakpoint variant (`abortOnFail`) is still ⬜ |
+| 5 | Spike test | ✅ Done 2026-12-20: survives 10×, recovers in ~1.5 min |
 | 6 | Soak test | ⬜ |
-| 7 | WebSocket (socket.io) scenario, then rerun load and soak mixed | ⬜ |
-| 8 | Tuning loop: one change at a time, compare against the baseline (optional) | ⬜ |
+| 7 | WebSocket (socket.io) scenario, in every test | ✅ Done 2026-12-20 |
+| 8 | Tuning loop: one change at a time, compare against the baseline (optional) | ⏭ **Next**: the message index |
 
 ## Resuming a session
 
@@ -36,24 +36,17 @@ Before a real run (not smoke), stop the dev stack so it doesn't compete for CPU:
 (`restart: on-failure`) but `lt-postgres` doesn't, so the backend crash-loops. `./run.sh up`
 fixes it; `./run.sh down` when you finish a session avoids it.
 
-### Next session starts here (left off 2026-10-26)
+### Next session starts here (left off 2026-12-20)
 
-Phases 0–3 are done and committed. The baseline is `load-20261026-011311` (FINDINGS.md). Next is
-**Phase 4, the stress test**:
+Moved to a new PC, where the CPU isolation was fixed and the stress, spike and WebSocket work was
+rewritten (the old PC's version was never pushed). The baseline is `load-20261220-113326`. Runs
+from the old PC are not comparable.
 
-1. **Decide the steps.** Proposal: 50 → 100 → 150 → 200 → 250 → 300 sessions/min, 3 min each,
-   then ramp down to watch recovery. It brackets the hypothesis below.
-2. **Write `tests/stress.js`**: same scenarios and thresholds as `tests/load.js`, with
-   `ramping-arrival-rate` steps and more headroom in `maxVUs` (busy VUs grow when responses slow
-   down). Then the **breakpoint** variant: keep ramping, `abortOnFail` on the thresholds, to find
-   the level where the SLOs break.
-3. **Write the hypothesis in FINDINGS.md before running.** From the baseline's cost per session
-   (~320 ms of Postgres CPU, ~260 ms of backend CPU): **Postgres runs out of CPU first, at
-   ~190 sessions/min**. History reads slow down first, then everything that waits on the DB.
-4. Stop the dev stack, `./run.sh up`, `./run.sh seed`, `./run.sh stress`.
-5. Read: the knee (where p95 curves up), which resource saturates first (Postgres CPU, backend
-   CPU, or DB connections stuck at 10), how it fails (slower? 5xx? timeouts? crash?), and
-   whether latency returns to baseline during the ramp-down.
+Next, in this order:
+
+1. **Phase 8, candidate 1: the `(channelId, createdAt)` index.** The history queries are ~99% of the
+   DB time. Rerun load and stress, and compare with the runs of 2026-12-20.
+2. **Phase 6, the soak test.** Watch backend memory: after the spike it stayed at ~365 MB.
 
 ---
 
@@ -61,9 +54,11 @@ Phases 0–3 are done and committed. The baseline is `load-20261026-011311` (FIN
 
 | Topic | Decision | Why |
 |---|---|---|
-| Load generator | k6 (v1.8.2) | Playwright drives real browsers (~100–300 MB per user), so it can't generate backend load. It comes back later as k6 browser / hybrid tests for the frontend. |
+| Load generator | k6 (v2.4.0) | Playwright drives real browsers (~100–300 MB per user), so it can't generate backend load. It comes back later as k6 browser / hybrid tests for the frontend. |
 | Rate limiter | `THROTTLE_LIMIT` / `AUTH_THROTTLE_LIMIT` env vars, lifted only in the load-test stack | All VUs share one IP. With the defaults we'd only measure 429s. |
 | System under test | Production image, **1 CPU / 1 GB**, isolated Postgres | Dev mode numbers are meaningless; the limits make the breaking point reachable and reproducible. |
+| CPU limit | `cpuset` (one real core each), not `cpus` (a time quota over all cores) | With a quota, the containers used several cores at once and then froze. See README, "CPU and memory isolation". |
+| Chat messages | Over WebSocket, with 100 listeners connected | It's what the frontend does. `POST /api/messages` was a stand-in. |
 | Dashboards | k6 web dashboard + HTML report per run, plus Prometheus/Grafana with cAdvisor and postgres-exporter | Client side (RED) next to server side (USE) |
 | Percentiles | k6 → Prometheus as **native histograms** | Correct p95 per time window. The default mode pre-computes percentiles that can't be re-aggregated. |
 | k6 Studio | Used to create and debug scripts, not to chart runs | That is what it is built for |
@@ -138,6 +133,8 @@ Files to create:
 
 ## Phases 3–6: The four tests
 
+_This is the original plan. The real shapes of load, stress and spike are in `tests/`._
+
 All four reuse the same scenarios and only change `options.scenarios`.
 
 **Working "normal traffic" hypothesis:** 200 active users each finishing a journey about every
@@ -158,6 +155,8 @@ steps should go around and past that, e.g. 50 → 100 → 150 → 200 → 250 �
 | Soak | Constant 8 it/s for 60 min (`SOAK_DURATION` for longer), **no reseed** during the run | p95 of message history drifts upward as `Message` grows (no index on `channelId, createdAt`). Watch memory for leaks. |
 
 ## Phase 7: WebSocket
+
+_Done: `lib/socket.js` and `scenarios/audience.js`. The notes below are the original plan._
 
 - k6 has no socket.io client, so we speak Engine.IO v4 over raw WebSocket:
   1. Connect to `ws://localhost:4001/socket.io/?EIO=4&transport=websocket&token=<JWT>`.
@@ -182,7 +181,10 @@ steps should go around and past that, e.g. 50 → 100 → 150 → 200 → 250 �
 6. Avatars: render `author.avatarUrl` (already in every message) directly in the frontend, with a
    fallback when it's null, instead of requesting `/api/users/:id/avatar` per author. Also decide
    what that endpoint should return when there's no avatar, instead of 404.
-7. CORS `maxAge` on `enableCors`, so the browser stops sending a preflight before most API calls
+7. Node's background threads: ~45% of the backend's CPU under overload. Profile first to confirm it's
+   garbage collection, then try smaller payloads (`GET /api/servers` is 270 KB) or
+   `--single-threaded-gc`.
+8. CORS `maxAge` on `enableCors`, so the browser stops sending a preflight before most API calls
    (browser-side gain; k6 won't show it).
 
 ---

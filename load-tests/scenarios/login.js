@@ -3,7 +3,7 @@
 import { SEED_PASSWORD, SEED_USER_COUNT, seedEmail } from '../lib/config.js';
 import { login } from '../lib/api.js';
 
-export function loginUser() {
+export async function loginUser() {
   const n = 1 + Math.floor(Math.random() * SEED_USER_COUNT);
-  login(seedEmail(n), SEED_PASSWORD);
+  await login(seedEmail(n), SEED_PASSWORD);
 }
