@@ -15,7 +15,7 @@ before moving on. The theory is in [README.md](README.md); the results go in [FI
 | 5 | Spike test | ✅ Done 2026-12-20: survives 10×, recovers in ~1.5 min |
 | 6 | Soak test | ⬜ |
 | 7 | WebSocket (socket.io) scenario, in every test | ✅ Done 2026-12-20 |
-| 8 | Tuning loop: one change at a time, compare against the baseline (optional) | ⏭ **Next**: the message index |
+| 8 | Tuning loop: one change at a time, compare against the baseline (optional) | 🔄 Message index ✅. ⏭ **Next**: `LIMIT` on the older page |
 
 ## Resuming a session
 
@@ -44,8 +44,11 @@ from the old PC are not comparable.
 
 Next, in this order:
 
-1. **Phase 8, candidate 1: the `(channelId, createdAt)` index.** The history queries are ~99% of the
-   DB time. Rerun load and stress, and compare with the runs of 2026-12-20.
+1. **Phase 8: page the older messages in SQL.** The index is done (load #6, stress #2) and fixed the
+   latest page. The older page still loads ~40,000 rows per request, because Prisma leaves out the
+   `LIMIT` when the order isn't unique. Change `orderBy` in `findAllForChannel`
+   (`messages.service.ts`) to `[{ createdAt: 'desc' }, { id: 'desc' }]`, check `rows / calls` in
+   `pg_stat_statements`, then rerun load and stress.
 2. **Phase 6, the soak test.** Watch backend memory: after the spike it stayed at ~365 MB.
 
 ---
@@ -173,7 +176,8 @@ _Done: `lib/socket.js` and `scenarios/audience.js`. The notes below are the orig
 
 ## Phase 8: Tuning candidates (one at a time)
 
-1. `@@index([channelId, createdAt])` on `Message`.
+1. ~~`@@index([channelId, createdAt])` on `Message`~~ ✅ Done 2026-12-20. Next: the missing `LIMIT`
+   on the older page (see "Next session starts here").
 2. Make the pool size configurable (`DB_POOL_MAX`).
 3. Measure the cost of the request-body logger.
 4. `UV_THREADPOOL_SIZE` for bcrypt (*lesson:* useless on 1 CPU).

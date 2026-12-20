@@ -246,6 +246,8 @@ All of them reuse the same user journey (`scenarios/`). Only the traffic shape c
   - "active" DB connections stuck at 10 while backend CPU is *below* 1.0 → requests are
     **queueing for a DB connection** (the app's `pg` pool has 10).
   - Postgres CPU flat at 1.0 → the **database** is the limit. Look at `pg_stat_statements`.
+- **Requests that hang for 60 s while others are fast**: new connections are being dropped. Check
+  `docker exec lt-backend cat /proc/net/netstat` for `ListenOverflows`.
 - **How it fails**: slower and slower responses? 5xx? Timeouts? A crash (uptime panel drops to 0)?
 - **Recovery**: when load drops, does latency return to baseline?
 

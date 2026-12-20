@@ -34,6 +34,8 @@ _Filled in as the tests are run._
 | Load #4 (one real core each) | `load-20261220-111759` | ✅ Pass | Older page p95 213 ms: the honest 1-core number |
 | **Load #5 (baseline, WebSocket)** | `load-20261220-113326` | ✅ Pass, 1,725/1,725 messages delivered | Round trip p95 35 ms. Backend 12% / Postgres 15% CPU |
 | Stress | `stress-20261220-114721` | Holds at 200/min except the older page, can't keep up past ~300–350 | 0 errors, but p95 reaches ~20 s |
+| Load #6 (message index) | `load-20261220-132112` | ✅ Pass | Latest page p95 89 → 22 ms, Postgres CPU −61% |
+| Stress #2 (message index) | `stress-20261220-133458` | p95 targets met at 200/min, can't keep up at 400 | Backend at 1.00 core; 2.9% of requests fail at 500/min |
 | Spike | `spike-20261220-120940` | ✅ Pass: survives 50 → 500/min | Normal again after ~1.5 min, nothing lost |
 | Soak | | | |
 
@@ -482,6 +484,89 @@ Known from the stress test: capacity is between 300 and 400 sessions/min.
   latency was back to normal **~1.5 min** after the spike ended. 3 was not measured on its own.
 - **Conclusion:** the server survives a 10× burst without losing anything, but for about 2.5
   minutes the app feels frozen. Memory that stays high is something to watch in the soak test.
+
+---
+
+## Tuning 1: index on `Message(channelId, createdAt)` (2026-12-20)
+
+Only the index changes (migration `20261220182022_add_message_channel_created_at_index`, 17 MB on
+200k messages). Query time in Postgres on an idle server, from `EXPLAIN ANALYZE`:
+
+| Query | Without index | With index |
+|---|---|---|
+| Latest page | 26 ms | **0.03 ms** |
+| Older page, as Prisma sends it | 49 ms | 26 ms |
+| Older page, if it had a `LIMIT` | 28 ms | 0.14 ms |
+
+**The older page has a second problem that no index can fix: it loads the whole channel.**
+`pg_stat_statements` shows **~40,000 rows returned per call**, to display 50. `findAllForChannel`
+passes `take: 51`, but with a cursor and an `orderBy` on a column that isn't unique (`createdAt`),
+Prisma sends the query without `LIMIT` and cuts the page in the backend's memory. This corrects load
+#2 and the stress test, which said the index alone would fix both pages. It may also explain the
+CPU that V8's background threads used under overload.
+
+### Load #6 and Stress #2 — hypotheses, written before the runs
+
+1. **Latest page:** p95 at 50/min drops from 89 ms to under 20 ms.
+2. **Older page:** improves less than the latest page, and stays the slowest endpoint.
+3. Postgres CPU per session falls by more than half. Backend CPU barely changes, because it still
+   receives 40,000 rows per older page.
+4. **Stress:** the backend becomes the clear bottleneck, so capacity rises only a little, to
+   ~400 sessions/min.
+
+Stress #2 also creates its VUs up front, so levels 400 and 500 get their full load this time. Compare
+levels 100–300 with stress #1; above that, stress #2 is the harder test.
+
+### Load #6 — `load-20261220-132112`
+
+- **Commit:** `a14a418` + the index. Same config as load #5. Fresh seed.
+- **Result:** ✅ every threshold passes. 48,145 requests, 0 failed, 0 dropped iterations, 1,725 of
+  1,725 messages delivered.
+
+  | 10-min hold | median #5 → #6 | p95 #5 → #6 |
+  |---|---|---|
+  | `GET /api/messages/channel/:id` | 31 → **2.8 ms** | 89 → **22 ms** |
+  | `GET /api/messages/channel/:id (older page)` | 111 → 88 ms | 228 → 159 ms |
+  | Message round trip | 2.9 → 2.9 ms | 35 → 21 ms |
+  | `GET /api/servers` | 7.3 → 7.0 ms | 19 → 12 ms |
+  | `GET /api/auth/me` | 1.4 → 1.5 ms | 35 → 30 ms |
+
+- **Server side:** Postgres **0.148 → 0.058 core (−61%)**, its CPU pressure 11% → 1%. Backend
+  0.120 → 0.113 core. The older page is now ~90% of all DB time.
+
+### Stress #2 — `stress-20261220-133458`
+
+- **Commit:** same as load #6, plus all VUs created up front. Fresh seed.
+- **Result:** ✅ the 100/min level meets every SLO, as required. p95 in ms, stress #1 → #2:
+
+  | Sessions/min | 100 | 200 | 300 | 400 | 500 |
+  |---|---|---|---|---|---|
+  | Really started (per min) | 100 → 100 | 200 → 200 | 300 → 300 | 350 → 383 | 358 → 424 |
+  | Latest history page | 108 → 70 | 194 → 91 | 614 → **225** | 6590 → 3015 | 20445 → 13036 |
+  | Older history page | 247 → 182 | 453 → **257** | 953 → **472** | 7471 → 3210 | 19085 → 17882 |
+  | Message round trip | 70 → 77 | 117 → 101 | 426 → **250** | 5297 → 2404 | 9858 → 2673 |
+  | Failed requests | 0 | 0 | 0 | 0 → 97 | 0 → **3,110 (2.9%)** |
+  | Backend CPU (core) | 0.22 → 0.23 | 0.43 → 0.43 | 0.69 → 0.70 | 0.85 → **1.00** | 0.85 → **1.00** |
+  | Postgres CPU (core) | 0.27 → 0.10 | 0.48 → 0.18 | 0.69 → 0.27 | 0.70 → 0.33 | 0.62 → 0.29 |
+
+- **Hypotheses:** 1 ✗ by a little (22 ms, not under 20). 2 ✓. 3 ✓. 4 ✓.
+- **Conclusion:**
+  1. **The index works.** The knee moves up: 200/min now meets the p95 targets on every endpoint,
+     and at 300/min only the older page misses them.
+  2. **Capacity barely moved**, because the limit is now clearly the backend: its core is at 1.00
+     while Postgres sits at ~0.3. It still can't keep up with 400/min.
+  3. **New failure mode: requests that hang for 60 s.** 3,211 requests timed out and 401 were cut
+     off. The kernel counted **127,967 `ListenOverflows`** in the backend container (since it
+     started, so including load #6). Node lets 511 new connections wait to be accepted. With its
+     core at 100% it accepts too slowly, the queue fills up, and new connections are dropped while
+     open ones keep working. That is why the median at 500/min was ~1 s while p95 was up to 60 s.
+  4. **First messages really lost: 687**, from 229 sessions whose socket never connected. Every
+     message that was sent got saved and echoed.
+  5. Don't read 3 and 4 as damage done by the index. This run also pushed more load than stress #1
+     (up to 424 started per minute against 358), so the two changes can't be told apart there.
+  6. **Next: give the older page a `LIMIT`.** Adding `id` to the `orderBy` makes the order unique,
+     so Prisma can page in SQL: 50 rows instead of 40,000. That should cut backend CPU, which is
+     now what limits everything.
 
 <!--
 ### <Test> — <testid>

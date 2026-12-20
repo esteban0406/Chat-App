@@ -209,4 +209,7 @@ model Message {
 
   author  User    @relation(fields: [authorId], references: [id], onDelete: Cascade)
   channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  // Message history: newest first within one channel.
+  @@index([channelId, createdAt])
 }
