@@ -32,11 +32,13 @@ _Filled in as the tests are run._
 | Load #2 (old PC baseline) | `load-20261026-011311` | ❌ older page p95 405 ms, everything else passes | 50 sessions/min = 61 req/s. Backend 22% / Postgres 27% CPU |
 | Load #3 (new PC, CPU quota) | `load-20261220-103452` | ✅ Pass. ⚠ CPU limit was a quota, not a core | Older page p95 148 ms |
 | Load #4 (one real core each) | `load-20261220-111759` | ✅ Pass | Older page p95 213 ms: the honest 1-core number |
-| **Load #5 (baseline, WebSocket)** | `load-20261220-113326` | ✅ Pass, 1,725/1,725 messages delivered | Round trip p95 35 ms. Backend 12% / Postgres 15% CPU |
+| Load #5 (WebSocket) | `load-20261220-113326` | ✅ Pass, 1,725/1,725 messages delivered | Round trip p95 35 ms. Backend 12% / Postgres 15% CPU |
 | Stress | `stress-20261220-114721` | Holds at 200/min except the older page, can't keep up past ~300–350 | 0 errors, but p95 reaches ~20 s |
 | Load #6 (message index) | `load-20261220-132112` | ✅ Pass | Latest page p95 89 → 22 ms, Postgres CPU −61% |
 | Stress #2 (message index) | `stress-20261220-133458` | p95 targets met at 200/min, can't keep up at 400 | Backend at 1.00 core; 2.9% of requests fail at 500/min |
-| Spike | `spike-20261220-120940` | ✅ Pass: survives 50 → 500/min | Normal again after ~1.5 min, nothing lost |
+| **Load #7 (baseline, older page fixed)** | `load-20261220-141041` | ✅ Pass | Older page p95 159 → 5 ms, backend CPU −57% |
+| Stress #3 (older page fixed) | `stress-20261220-142421` | ✅ **All SLOs met up to 500/min**, 0 errors | Backend at 0.77 core; the limit is above 500 |
+| Spike (before both fixes) | `spike-20261220-120940` | ✅ Pass: survives 50 → 500/min | Normal again after ~1.5 min, nothing lost |
 | Soak | | | |
 
 ---
@@ -567,6 +569,77 @@ levels 100–300 with stress #1; above that, stress #2 is the harder test.
   6. **Next: give the older page a `LIMIT`.** Adding `id` to the `orderBy` makes the order unique,
      so Prisma can page in SQL: 50 rows instead of 40,000. That should cut backend CPU, which is
      now what limits everything.
+
+---
+
+## Tuning 2: page the older messages in SQL (2026-12-20)
+
+`findAllForChannel` now orders by `createdAt` **and `id`**. The order is unique, so Prisma adds the
+`LIMIT` to the query instead of loading the whole channel and cutting the page in memory.
+
+| Older page, idle server | Before | After |
+|---|---|---|
+| Rows read from Postgres | ~40,000 | **51** |
+| Time in the API | 80–150 ms | **3–8 ms** |
+
+The first 8 pages of all 5 channels are identical before and after (same messages, same order).
+
+### Load #7 and Stress #3 — hypotheses, written before the runs
+
+Same test settings as load #6 and stress #2, so only the query changes.
+
+1. **Older page:** p95 at 50/min drops from 159 ms to about the latest page's (~20 ms).
+2. Postgres CPU falls again, to ~0.02 core at 50/min. **Backend CPU falls by at least 25%**, because
+   it no longer builds 40,000 rows per older page.
+3. The tail of every other endpoint improves too: nothing blocks the event loop for that long.
+4. **Stress:** the backend is still the limit, but 400/min fits. 500/min may or may not.
+
+### Load #7 — `load-20261220-141041` ⭐ baseline
+
+- **Commit:** `badfa84` + the `orderBy` change. Fresh seed.
+- **Result:** ✅ every threshold passes. 47,861 requests, 0 failed, 1,722 of 1,722 messages delivered.
+
+  | 10-min hold | median #6 → #7 | p95 #6 → #7 | p99 #6 → #7 |
+  |---|---|---|---|
+  | Older history page | 88 → **2.9 ms** | 159 → **5 ms** | 201 → 8 ms |
+  | Latest history page | 2.8 → 2.7 ms | 22 → 5 ms | 76 → 8 ms |
+  | Message round trip | 2.9 → 2.9 ms | 21 → 6 ms | 78 → 11 ms |
+  | `GET /api/auth/me` | 1.5 → 1.4 ms | 30 → **3 ms** | 86 → 4 ms |
+  | `GET /api/servers` | 7.0 → 7.0 ms | 12 → 12 ms | 32 → 27 ms |
+  | `POST /api/auth/login` | 43 → 44 ms | 72 → 54 ms | 145 → 57 ms |
+
+- **Server side:** backend **0.113 → 0.048 core (−57%)**, Postgres 0.058 → 0.027 core.
+
+### Stress #3 — `stress-20261220-142421`
+
+- **Commit:** same as load #7. Same settings as stress #2. Fresh seed.
+- **Result:** ✅ **every level meets every SLO, including 500/min.** 435,531 requests, 0 failed, 0
+  dropped iterations, 16,236 of 16,236 messages delivered, 0 `ListenOverflows`.
+  Stress #2 → #3:
+
+  | Sessions/min | 200 | 300 | 400 | 500 |
+  |---|---|---|---|---|
+  | Really started (per min) | 200 → 200 | 300 → 300 | 383 → **400** | 424 → **500** |
+  | Older page, p95 ms | 257 → 7 | 472 → 16 | 3210 → 24 | 17882 → **73** |
+  | Latest page, p95 ms | 91 → 7 | 225 → 12 | 3015 → 26 | 13036 → **79** |
+  | Message round trip, p95 ms | 101 → 9 | 250 → 17 | 2404 → 36 | 2673 → **92** |
+  | Failed requests | 0 → 0 | 0 → 0 | 97 → 0 | 3,110 → **0** |
+  | Backend CPU (core) | 0.43 → 0.17 | 0.70 → 0.31 | 1.00 → 0.50 | 1.00 → **0.77** |
+  | Postgres CPU (core) | 0.18 → 0.07 | 0.27 → 0.09 | 0.33 → 0.12 | 0.29 → 0.15 |
+  | Backend memory, max (MB) | 253 → 159 | 334 → 170 | 444 → 193 | 456 → **197** |
+
+- **Hypotheses:** 1 ✓ (5 ms, better than expected). 2 ✓. 3 ✓. 4 ✓, and 500/min fits too.
+- **Conclusion:**
+  1. **The server now handles 10× the expected peak** within the SLOs. Before the two fixes, only
+     100/min met them all. The stress test no longer finds the limit: the backend has
+     ~0.23 core left at 500/min.
+  2. **One endpoint was slowing down all the others.** Building 40,000 rows blocked the backend's
+     only JavaScript thread, so any request arriving then had to wait. This corrects load #4: the
+     tail of `/auth/me` came mostly from that, not from waiting for Postgres.
+  3. It also explains most of the memory growth and background-thread CPU seen earlier today.
+  4. **What real users get today:** the frontend can't load older messages yet, so the journey's
+     30% of older pages models planned behavior. The index helps users now; this fix makes
+     scrolling back safe to build.
 
 <!--
 ### <Test> — <testid>

@@ -73,7 +73,9 @@ export class MessagesService {
           select: { id: true, username: true, avatarUrl: true, status: true },
         },
       },
-      orderBy: { createdAt: 'desc' },
+      // `id` makes the order unique. Without it, Prisma can't use LIMIT together with a cursor: it
+      // loads every older message of the channel and cuts the page in memory.
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1, // Get one extra to check if there are more
       ...(cursor && {
         cursor: { id: cursor },

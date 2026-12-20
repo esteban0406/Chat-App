@@ -10,12 +10,12 @@ before moving on. The theory is in [README.md](README.md); the results go in [FI
 | 0 | Setup: stack, seed, throttle env vars, dashboards, docs | ✅ Done 2026-10-22 |
 | 1 | k6 Studio exploration (you: record, generate, validate) | ✅ Done 2026-10-25 (request count and journey decisions in FINDINGS.md) |
 | 2 | Shared k6 library, user journey, smoke test | ✅ Done 2026-10-25 (smoke passes, see FINDINGS.md) |
-| 3 | Load test (baseline) | ✅ Done 2026-10-26. Redone on the new PC 2026-12-20: baseline = `load-20261220-113326` |
-| 4 | Stress test | ✅ Done 2026-12-20: can't keep up past ~300–350 sessions/min. The breakpoint variant (`abortOnFail`) is still ⬜ |
+| 3 | Load test (baseline) | ✅ Done 2026-10-26. Redone on the new PC 2026-12-20: baseline = `load-20261220-141041` |
+| 4 | Stress test | ✅ Done 2026-12-20: broke past ~300–350 sessions/min; after the Phase 8 fixes it holds 500. The breakpoint variant (`abortOnFail`) is still ⬜ |
 | 5 | Spike test | ✅ Done 2026-12-20: survives 10×, recovers in ~1.5 min |
 | 6 | Soak test | ⬜ |
 | 7 | WebSocket (socket.io) scenario, in every test | ✅ Done 2026-12-20 |
-| 8 | Tuning loop: one change at a time, compare against the baseline (optional) | 🔄 Message index ✅. ⏭ **Next**: `LIMIT` on the older page |
+| 8 | Tuning loop: one change at a time, compare against the baseline (optional) | 🔄 Message index ✅, `LIMIT` on the older page ✅ |
 
 ## Resuming a session
 
@@ -39,17 +39,16 @@ fixes it; `./run.sh down` when you finish a session avoids it.
 ### Next session starts here (left off 2026-12-20)
 
 Moved to a new PC, where the CPU isolation was fixed and the stress, spike and WebSocket work was
-rewritten (the old PC's version was never pushed). The baseline is `load-20261220-113326`. Runs
-from the old PC are not comparable.
+rewritten (the old PC's version was never pushed). Runs from the old PC are not comparable.
+
+Both history fixes are done (index, then `LIMIT` on the older page). The baseline to compare with is
+now **`load-20261220-141041`**, and every SLO holds up to 500 sessions/min.
 
 Next, in this order:
 
-1. **Phase 8: page the older messages in SQL.** The index is done (load #6, stress #2) and fixed the
-   latest page. The older page still loads ~40,000 rows per request, because Prisma leaves out the
-   `LIMIT` when the order isn't unique. Change `orderBy` in `findAllForChannel`
-   (`messages.service.ts`) to `[{ createdAt: 'desc' }, { id: 'desc' }]`, check `rows / calls` in
-   `pg_stat_statements`, then rerun load and stress.
-2. **Phase 6, the soak test.** Watch backend memory: after the spike it stayed at ~365 MB.
+1. **Find the new limit:** `./run.sh stress -e LEVELS=500,600,700,800`. Expect the backend's CPU to
+   run out first (0.77 core at 500/min).
+2. **Phase 6, the soak test.** Check that backend memory stays flat.
 
 ---
 
@@ -176,8 +175,8 @@ _Done: `lib/socket.js` and `scenarios/audience.js`. The notes below are the orig
 
 ## Phase 8: Tuning candidates (one at a time)
 
-1. ~~`@@index([channelId, createdAt])` on `Message`~~ ✅ Done 2026-12-20. Next: the missing `LIMIT`
-   on the older page (see "Next session starts here").
+1. ~~`@@index([channelId, createdAt])` on `Message`~~ ✅ Done 2026-12-20, together with the
+   missing `LIMIT` on the older page (`orderBy` in `findAllForChannel`).
 2. Make the pool size configurable (`DB_POOL_MAX`).
 3. Measure the cost of the request-body logger.
 4. `UV_THREADPOOL_SIZE` for bcrypt (*lesson:* useless on 1 CPU).
@@ -185,8 +184,8 @@ _Done: `lib/socket.js` and `scenarios/audience.js`. The notes below are the orig
 6. Avatars: render `author.avatarUrl` (already in every message) directly in the frontend, with a
    fallback when it's null, instead of requesting `/api/users/:id/avatar` per author. Also decide
    what that endpoint should return when there's no avatar, instead of 404.
-7. Node's background threads: ~45% of the backend's CPU under overload. Profile first to confirm it's
-   garbage collection, then try smaller payloads (`GET /api/servers` is 270 KB) or
+7. Node's background threads: ~45% of the backend's CPU under overload, before the older page was
+   fixed. Measure again. If it's still high, profile it, then try smaller payloads (`GET /api/servers` is 270 KB) or
    `--single-threaded-gc`.
 8. CORS `maxAge` on `enableCors`, so the browser stops sending a preflight before most API calls
    (browser-side gain; k6 won't show it).

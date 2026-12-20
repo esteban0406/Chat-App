@@ -92,6 +92,21 @@ describe('MessagesService', () => {
     expect(result.nextCursor).toBe('m2');
   });
 
+  it('findAllForChannel orders by a unique key so the cursor query gets a LIMIT', async () => {
+    mockMembership();
+    prisma.message.findMany.mockResolvedValue([]);
+
+    await service.findAllForChannel('c1', 'u1', { limit: 3, cursor: 'm2' });
+    expect(prisma.message.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 4,
+        cursor: { id: 'm2' },
+        skip: 1,
+      }),
+    );
+  });
+
   // --- findOne ---
   it('findOne returns message', async () => {
     const msg = { id: 'm1', channelId: 'c1', channel: { serverId: 's1' } };
