@@ -38,6 +38,7 @@ _Filled in as the tests are run._
 | Stress #2 (message index) | `stress-20261220-133458` | p95 targets met at 200/min, can't keep up at 400 | Backend at 1.00 core; 2.9% of requests fail at 500/min |
 | **Load #7 (baseline, older page fixed)** | `load-20261220-141041` | ✅ Pass | Older page p95 159 → 5 ms, backend CPU −57% |
 | Stress #3 (older page fixed) | `stress-20261220-142421` | ✅ **All SLOs met up to 500/min**, 0 errors | Backend at 0.77 core; the limit is above 500 |
+| **Stress #4 (500–800)** | `stress-20261220-145124` | **Limit: ~560 sessions/min** (~760 req/s). 500 meets the SLOs, 600 doesn't | Backend at 1.00 core, Postgres at 0.18 |
 | Spike (before both fixes) | `spike-20261220-120940` | ✅ Pass: survives 50 → 500/min | Normal again after ~1.5 min, nothing lost |
 | Soak | | | |
 
@@ -640,6 +641,53 @@ Same test settings as load #6 and stress #2, so only the query changes.
   4. **What real users get today:** the frontend can't load older messages yet, so the journey's
      30% of older pages models planned behavior. The index helps users now; this fix makes
      scrolling back safe to build.
+
+### Stress #4 — hypothesis, written before the run
+
+`LEVELS=500,600,700,800`, to find the limit that stress #3 didn't reach. Same code as load #7.
+
+1. The backend's CPU runs out first. It used 75 ms per session at 400/min and 92 ms at 500/min, so
+   the cost per session grows with the load. **600/min is the edge** (~0.95 core) and 700/min is
+   past it.
+2. Postgres stays under 0.25 core.
+3. Past the limit it slows down first. Failed requests (`ListenOverflows`) appear only once the
+   core has been at 100% for a while.
+
+### Stress #4 — `stress-20261220-145124`
+
+- **Commit:** `7794acc`, `LEVELS=500,600,700,800`. Fresh seed.
+- **Result:** ✅ 500/min meets every SLO again, as required. **600/min doesn't hold.** 671,058
+  requests, 6,670 failed (1%): 6,039 timed out after 60 s and 631 were cut off.
+
+  | Sessions/min | 500 | 600 | 700 | 800 | recovery (50) |
+  |---|---|---|---|---|---|
+  | Really started (per min) | 500 | 582 | 526 | 509 | 50 |
+  | Requests/s | 681 | 757 | 745 | 754 | |
+  | Latest history page, p95 ms | 76 | **2253** | 8101 | 5451 | 37 |
+  | Message round trip, p95 ms | 94 | **1835** | 891 | 387 | 29 |
+  | Session length, median (s) | 16 | 35 | 116 | 96 | 16 |
+  | Failed requests | 0 | 232 | 3,115 | 2,235 | 0 |
+  | Backend / Postgres CPU (core) | 0.78 / 0.16 | **1.00** / 0.18 | 1.00 / 0.16 | 1.00 / 0.17 | |
+
+- **Read 700 and 800 as "overloaded", not as levels.** By then k6 had all its 1,000 chat users
+  waiting on the server, so it couldn't start more sessions. 800 looks better than 700 only because
+  many sessions couldn't connect, which left less work for the others.
+- **Hypotheses:** 1 partly: the backend's CPU runs out first ✓, but 600/min is already past the edge
+  ✗. 2 ✓. 3 ✓: the core reached 100% about 5 min into the run, and the first `ListenOverflows` came
+  ~2 min later.
+- **Conclusion:**
+  1. **The limit is ~560 sessions/min**: throughput stops at ~760 requests/s, and one session is ~81
+     requests. This morning it was ~300–350. The highest level tested that meets the SLOs is 500.
+  2. **Backend CPU is the only bottleneck.** Postgres is 80% idle, so more database work won't help.
+  3. **It degrades sharply.** 500 → 600/min (+20% load) makes history pages 30× slower. In
+     production, alert well before that, e.g. at 70% backend CPU.
+  4. Recovery is good: normal latency within ~1.5 min after the load drops, and no restart. But
+     1,095 messages were never sent, because their sessions couldn't open a socket.
+  5. **Where to look next:** avatars are 92% of all requests (618k of 671k) and nearly all of them
+     are 404s. At low load they were almost free, but now request count is what fills the core.
+     Profile the backend at 500/min to confirm before changing anything.
+  6. The audience stayed at 100. With more people listening, each message costs more, so the limit in
+     sessions/min would be lower.
 
 <!--
 ### <Test> — <testid>

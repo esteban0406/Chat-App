@@ -11,7 +11,7 @@ before moving on. The theory is in [README.md](README.md); the results go in [FI
 | 1 | k6 Studio exploration (you: record, generate, validate) | ✅ Done 2026-10-25 (request count and journey decisions in FINDINGS.md) |
 | 2 | Shared k6 library, user journey, smoke test | ✅ Done 2026-10-25 (smoke passes, see FINDINGS.md) |
 | 3 | Load test (baseline) | ✅ Done 2026-10-26. Redone on the new PC 2026-12-20: baseline = `load-20261220-141041` |
-| 4 | Stress test | ✅ Done 2026-12-20: broke past ~300–350 sessions/min; after the Phase 8 fixes it holds 500. The breakpoint variant (`abortOnFail`) is still ⬜ |
+| 4 | Stress test | ✅ Done 2026-12-20: broke past ~300–350 sessions/min; after the Phase 8 fixes the limit is ~560. The breakpoint variant (`abortOnFail`) is still ⬜ |
 | 5 | Spike test | ✅ Done 2026-12-20: survives 10×, recovers in ~1.5 min |
 | 6 | Soak test | ⬜ |
 | 7 | WebSocket (socket.io) scenario, in every test | ✅ Done 2026-12-20 |
@@ -46,9 +46,11 @@ now **`load-20261220-141041`**, and every SLO holds up to 500 sessions/min.
 
 Next, in this order:
 
-1. **Find the new limit:** `./run.sh stress -e LEVELS=500,600,700,800`. Expect the backend's CPU to
-   run out first (0.77 core at 500/min).
+1. **Profile the backend at 500/min.** The limit is ~560 sessions/min (stress #4), and backend CPU is
+   the only bottleneck. The main suspect is avatars: 92% of all requests, nearly all 404s (Phase 8,
+   candidate 6).
 2. **Phase 6, the soak test.** Check that backend memory stays flat.
+3. **Rerun the spike test**: the last one is from before the history fixes.
 
 ---
 
